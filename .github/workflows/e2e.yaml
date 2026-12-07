@@ -31,6 +31,13 @@ jobs:
       - name: Setup Helm
         uses: azure/setup-helm@v4
 
+      - name: Run Python unit tests
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/workspace:ro" \
+            ghcr.io/sn0rt/utils:utils-v0.0.3 \
+            python3 /workspace/chart/scripts/s3_lifecycle_manager.py test
+
       - name: Create kind cluster
         uses: helm/kind-action@v1
         with:
@@ -82,12 +89,14 @@ jobs:
           echo ""
 
           echo "=== MinIO Service ==="
-          kubectl get services -n minio
-          kubectl port-forward -n minio svc/minio 9000:9000 &
-          echo "MinIO accessible at localhost:9000"
+          kubectl get services -n minio || true
+
+          echo "=== MinIO Pods & Describe ==="
+          kubectl get pods -n minio -o wide || true
+          kubectl describe pods -n minio -l app=minio || true
 
           echo "=== MinIO Logs ==="
-          kubectl logs -n minio -l app=minio --tail=100
+          kubectl logs -n minio -l app=minio --tail=100 || echo "No minio logs available"
 
           echo "=== S3 Housekeeping CronJobs ==="
           kubectl get cronjobs -n s3-housekeeping-e2e -o wide || echo "No cronjobs found"

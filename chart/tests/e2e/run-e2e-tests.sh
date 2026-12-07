@@ -84,6 +84,45 @@ test_create_secrets() {
     fi
 }
 
+# Test 1b: Ensure test buckets exist in S3 backend (via S3 API)
+test_create_buckets() {
+    log_info "Ensuring test buckets exist in S3 backend..."
+
+    local buckets=("my-bucket")
+    if [[ "${USE_MULTI_BUCKET:-false}" == "true" ]]; then
+        buckets=("test-bucket-1" "test-bucket-2" "logs-bucket" "my-bucket")
+    fi
+
+    local bucket_list="${buckets[*]}"
+    if kubectl run init-s3-buckets --rm -i \
+        --namespace="${TEST_NAMESPACE}" \
+        --image=ghcr.io/sn0rt/utils:utils-v0.0.3 \
+        --env="AWS_ACCESS_KEY_ID=${MINIO_ACCESS_KEY}" \
+        --env="AWS_SECRET_ACCESS_KEY=${MINIO_SECRET_KEY}" \
+        --env="AWS_DEFAULT_REGION=us-east-1" \
+        --restart=Never \
+        --timeout=300s \
+        -- bash -c "
+            set -euo pipefail
+            endpoint='http://minio.minio.svc.cluster.local:9000'
+            for b in ${bucket_list}; do
+                if aws s3api head-bucket --bucket \"\${b}\" --endpoint-url \"\${endpoint}\" 2>/dev/null; then
+                    echo \"Bucket '\${b}' already exists\"
+                else
+                    echo \"Creating bucket '\${b}'...\"
+                    aws s3 mb \"s3://\${b}\" --endpoint-url \"\${endpoint}\"
+                fi
+            done
+            aws s3 ls --endpoint-url \"\${endpoint}\"
+        "; then
+        log_success "All required S3 buckets are ready (${bucket_list})"
+        return 0
+    else
+        log_error "Failed to create required S3 buckets"
+        return 1
+    fi
+}
+
 # Test 2: Deploy S3 Housekeeping chart
 test_deploy_chart() {
     log_info "Deploying S3 Housekeeping chart..."
@@ -336,6 +375,7 @@ main() {
 
     # Run all tests
     run_test "Create Secrets" test_create_secrets
+    run_test "Create S3 Buckets" test_create_buckets
     run_test "Deploy Chart" test_deploy_chart
     run_test "Lifecycle Application" test_lifecycle_application
     run_test "Verify Lifecycle Configs" test_verify_lifecycle_configs
