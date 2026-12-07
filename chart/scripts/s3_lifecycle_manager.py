@@ -19,9 +19,11 @@ Version: 3.0 (Python with boto3)
 import json
 import os
 import sys
+import copy
+import tempfile
 import argparse
 import logging
-from datetime import datetime
+from datetime import datetime, date, timezone
 from typing import Dict, Any, Optional
 
 try:
@@ -205,57 +207,154 @@ class S3LifecycleManager:
 
         return True
 
+    @staticmethod
+    def _json_default(value: Any) -> Any:
+        """JSON serializer for objects not serializable by default (e.g., datetime)."""
+        if isinstance(value, (datetime, date)):
+            return value.isoformat()
+        return str(value)
+
+    def normalize_rule_to_v2(self, rule: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize an S3 lifecycle rule from legacy V1 format to V2 Filter format.
+
+        In S3/OBS Lifecycle V2, base-level 'Prefix' cannot be mixed with 'Filter'.
+        This converts any V1 rule (base-level 'Prefix' or missing 'Filter') into
+        a V2 rule using 'Filter': {'Prefix': ...}.
+
+        Args:
+            rule: Lifecycle rule dictionary
+
+        Returns:
+            Deep-copied lifecycle rule normalized to V2 format
+        """
+        normalized = copy.deepcopy(rule)
+        rule_id = normalized.get('ID', '<unnamed>')
+
+        # Convert legacy singular V1 transition keys if present
+        if 'Transition' in normalized and 'Transitions' not in normalized:
+            transition = normalized.pop('Transition')
+            normalized['Transitions'] = transition if isinstance(transition, list) else [transition]
+            self.logger.debug(f"Converted legacy 'Transition' to 'Transitions' for rule '{rule_id}'")
+
+        if 'NoncurrentVersionTransition' in normalized and 'NoncurrentVersionTransitions' not in normalized:
+            nc_transition = normalized.pop('NoncurrentVersionTransition')
+            normalized['NoncurrentVersionTransitions'] = (
+                nc_transition if isinstance(nc_transition, list) else [nc_transition]
+            )
+            self.logger.debug(
+                f"Converted legacy 'NoncurrentVersionTransition' to 'NoncurrentVersionTransitions' for rule '{rule_id}'"
+            )
+
+        if 'Prefix' in normalized:
+            prefix = normalized.pop('Prefix')
+            prefix_value = '' if prefix is None else prefix
+
+            if 'Filter' not in normalized or normalized['Filter'] is None:
+                normalized['Filter'] = {'Prefix': prefix_value}
+                self.logger.info(
+                    f"Converted V1 rule '{rule_id}' (Prefix='{prefix_value}') to V2 Filter format"
+                )
+            elif isinstance(normalized['Filter'], dict) and not normalized['Filter']:
+                normalized['Filter'] = {'Prefix': prefix_value}
+                self.logger.info(
+                    f"Merged base-level Prefix='{prefix_value}' into empty Filter for rule '{rule_id}'"
+                )
+            else:
+                self.logger.warning(
+                    f"Rule '{rule_id}' contained both base-level 'Prefix' and 'Filter'; removed base-level 'Prefix'"
+                )
+        elif 'Filter' not in normalized or normalized['Filter'] is None:
+            # Rule without Filter and without Prefix (whole-bucket V1 rule) -> V2 whole-bucket Filter
+            normalized['Filter'] = {'Prefix': ''}
+            self.logger.info(
+                f"Converted rule '{rule_id}' without 'Filter' to V2 whole-bucket Filter"
+            )
+        elif isinstance(normalized['Filter'], dict) and not normalized['Filter']:
+            # Normalize empty Filter {} to {'Prefix': ''} for broad S3/Huawei OBS compatibility
+            normalized['Filter'] = {'Prefix': ''}
+
+        return normalized
+
+    def normalize_lifecycle_config_to_v2(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize all rules in a lifecycle configuration to S3 Lifecycle V2 format.
+
+        Also strips non-rule response metadata keys (e.g. TransitionDefaultMinimumObjectSize)
+        so the returned dict is safe to send to put_bucket_lifecycle_configuration.
+
+        Args:
+            config: Lifecycle configuration dictionary
+
+        Returns:
+            V2-normalized lifecycle configuration dictionary
+        """
+        if not config:
+            return {}
+
+        rules = config.get('Rules', [])
+        return {
+            'Rules': [self.normalize_rule_to_v2(rule) for rule in rules]
+        }
+
     def merge_lifecycle_configs(self, local_config: Dict[str, Any],
                               remote_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """Merge local and remote lifecycle configurations intelligently.
+        """Merge local and remote lifecycle configurations intelligently in V2 format.
 
         Merge Logic:
-        - If remote has no configuration: use local configuration entirely
+        - All rules (both local and remote) are normalized from V1 ('Prefix') to V2 ('Filter')
+          to avoid 'base level prefix cannot be used in lifecycle v2' errors.
+        - If remote has no configuration (None): use V2-normalized local configuration
         - If remote has configuration:
-          - Remote rules without matching local rule ID: keep remote rules
-          - Remote rules with matching local rule ID: override with local rules
-          - Local rules not in remote: add to final configuration
+          - Remote rules without matching local rule ID: keep remote rules (normalized to V2)
+          - Remote rules with matching local rule ID: override with local rules (normalized to V2)
+          - Local rules not in remote: add to final configuration (normalized to V2)
 
         Args:
             local_config: Local lifecycle configuration
             remote_config: Remote lifecycle configuration (can be None)
 
         Returns:
-            Merged configuration dictionary
+            Merged V2 lifecycle configuration dictionary
         """
         self.logger.debug("Starting lifecycle configuration merge")
-        # If remote config is None or empty, use local config entirely
-        if not remote_config:
-            self.logger.debug("No remote configuration found, using local configuration")
-            return local_config
+        normalized_local = self.normalize_lifecycle_config_to_v2(local_config)
 
-        # Extract rules arrays from both configurations
-        local_rules = local_config.get('Rules', [])
-        remote_rules = remote_config.get('Rules', [])
+        # If remote config is None (explicitly no existing lifecycle config), use local config
+        if remote_config is None:
+            self.logger.debug("No remote configuration found, using local configuration")
+            return normalized_local
+
+        if not isinstance(remote_config, dict) or 'Rules' not in remote_config or not isinstance(remote_config['Rules'], list):
+            raise ValueError(
+                "Remote lifecycle configuration is missing valid 'Rules' list; "
+                "aborting merge to prevent overwriting existing policies"
+            )
+
+        # Extract and normalize rules arrays from both configurations
+        local_rules = normalized_local.get('Rules', [])
+        remote_rules = [self.normalize_rule_to_v2(rule) for rule in remote_config.get('Rules', [])]
 
         self.logger.debug(f"Local rules count: {len(local_rules)}")
         self.logger.debug(f"Remote rules count: {len(remote_rules)}")
 
         # Step 1: Start with all local rules (these will override any remote rules with same ID)
-        merged_rules = local_rules.copy()
-        local_rule_ids = {rule['ID'] for rule in local_rules}
+        merged_rules = list(local_rules)
+        local_rule_ids = {rule['ID'] for rule in local_rules if 'ID' in rule}
 
         self.logger.debug(f"Local rule IDs: {local_rule_ids}")
 
         # Step 2: Add remote rules that don't have matching local rule IDs
         for remote_rule in remote_rules:
-            remote_rule_id = remote_rule['ID']
+            remote_rule_id = remote_rule.get('ID')
 
-            if remote_rule_id not in local_rule_ids:
+            if remote_rule_id is None or remote_rule_id not in local_rule_ids:
                 # Remote rule doesn't exist in local, add it to merged rules
                 merged_rules.append(remote_rule)
                 self.logger.debug(f"Adding remote rule ID '{remote_rule_id}' (not in local config)")
             else:
                 self.logger.debug(f"Skipping remote rule ID '{remote_rule_id}' (overridden by local config)")
 
-        # Step 3: Build final configuration using local config as base
-        merged_config = local_config.copy()
-        merged_config['Rules'] = merged_rules
+        # Step 3: Build clean V2 lifecycle configuration
+        merged_config = {'Rules': merged_rules}
 
         self.logger.debug(f"Final merged rules count: {len(merged_rules)}")
         self.logger.debug("Merge completed successfully")
@@ -269,7 +368,7 @@ class S3LifecycleManager:
             bucket_name: S3 bucket name
 
         Returns:
-            Current lifecycle configuration or None if none exists
+            Current lifecycle configuration or None if NoSuchLifecycleConfiguration
         """
         try:
             self.logger.debug(f"Getting lifecycle configuration for bucket: {bucket_name}")
@@ -277,10 +376,19 @@ class S3LifecycleManager:
 
             # Remove ResponseMetadata and return only the configuration
             config = {k: v for k, v in response.items() if k != 'ResponseMetadata'}
+
+            # Guard against HTTP 200 responses where XML parsing yields no 'Rules'
+            # (which would otherwise look empty and silently overwrite existing remote rules)
+            if 'Rules' not in config or not isinstance(config['Rules'], list) or len(config['Rules']) == 0:
+                raise ValueError(
+                    f"Unexpected response from get_bucket_lifecycle_configuration for bucket '{bucket_name}': "
+                    "HTTP 200 returned without non-empty 'Rules'. Aborting to prevent overwriting existing policies."
+                )
+
             return config
 
         except ClientError as e:
-            error_code = e.response['Error']['Code']
+            error_code = e.response.get('Error', {}).get('Code', '')
             if error_code == 'NoSuchLifecycleConfiguration':
                 self.logger.info("No existing lifecycle configuration found")
                 return None
@@ -382,9 +490,10 @@ class S3LifecycleManager:
             self.logger.debug("=" * 50)
             self.logger.debug("1. LOCAL POLICY FILE:")
             self.logger.debug("=" * 50)
-            self.logger.debug(json.dumps(local_config, indent=2))
+            self.logger.debug(json.dumps(local_config, indent=2, default=self._json_default))
             self.logger.debug("=" * 50)
-        except Exception:
+        except Exception as e:
+            self.logger.error(f"Failed to load local lifecycle configuration: {e}")
             return False
 
         # Get current configuration
@@ -398,23 +507,28 @@ class S3LifecycleManager:
             self.logger.debug("2. CURRENT REMOTE POLICY FILE:")
             self.logger.debug("=" * 50)
             if remote_config:
-                self.logger.debug(json.dumps(remote_config, indent=2))
+                self.logger.debug(json.dumps(remote_config, indent=2, default=self._json_default))
             else:
                 self.logger.debug("No remote configuration found")
             self.logger.debug("=" * 50)
-        except Exception:
+        except Exception as e:
+            self.logger.error(f"Aborting due to error retrieving current lifecycle configuration: {e}")
             return False
 
-        # Merge configurations
+        # Merge configurations (and normalize any V1 rules to V2)
         self.logger.info("")
         self.logger.info("Merging configurations...")
-        merged_config = self.merge_lifecycle_configs(local_config, remote_config)
+        try:
+            merged_config = self.merge_lifecycle_configs(local_config, remote_config)
+        except Exception as e:
+            self.logger.error(f"Failed to merge lifecycle configurations: {e}")
+            return False
         # 3. Show merged policy file
         self.logger.debug("")
         self.logger.debug("=" * 50)
         self.logger.debug("3. MERGED POLICY FILE:")
         self.logger.debug("=" * 50)
-        self.logger.debug(json.dumps(merged_config, indent=2))
+        self.logger.debug(json.dumps(merged_config, indent=2, default=self._json_default))
         self.logger.debug("=" * 50)
 
         # Compare current with merged configuration
@@ -429,7 +543,7 @@ class S3LifecycleManager:
                 backup_file = f"/tmp/lifecycle-backup-{bucket_name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
                 try:
                     with open(backup_file, 'w') as f:
-                        json.dump(remote_config, f, indent=2)
+                        json.dump(remote_config, f, indent=2, default=self._json_default)
                     self.logger.info(f"Current configuration backed up to: {backup_file}")
                 except Exception as e:
                     self.logger.warning(f"Failed to create backup: {e}")
@@ -452,7 +566,7 @@ class S3LifecycleManager:
                 self.logger.debug("4. CURRENT EFFECTIVE POLICY AFTER UPDATE:")
                 self.logger.debug("=" * 50)
                 if updated_config:
-                    self.logger.debug(json.dumps(updated_config, indent=2))
+                    self.logger.debug(json.dumps(updated_config, indent=2, default=self._json_default))
                 else:
                     self.logger.debug("No lifecycle configuration found in S3")
                 self.logger.debug("=" * 50)
@@ -463,8 +577,8 @@ class S3LifecycleManager:
                 else:
                     self.logger.error(Colors.red("ERROR: Configuration update verification failed"))
                     return False
-            except Exception:
-                self.logger.error(Colors.red("ERROR: Failed to verify configuration update"))
+            except Exception as e:
+                self.logger.error(Colors.red(f"ERROR: Failed to verify configuration update: {e}"))
                 return False
 
         # Print summary
@@ -484,7 +598,12 @@ class S3LifecycleManager:
 
     def _configs_equal(self, config1: Optional[Dict[str, Any]],
                       config2: Optional[Dict[str, Any]]) -> bool:
-        """Compare two configurations for equality.
+        """Compare two configurations for deep, order-independent equality.
+
+        Ignores extra top-level S3 response metadata (such as TransitionDefaultMinimumObjectSize)
+        when comparing lifecycle configs with 'Rules', normalizes empty V2 Filter {} to
+        {'Prefix': ''}, and handles datetime values. Intentionally distinguishes legacy V1
+        base-level 'Prefix' from V2 'Filter' so V1 remote rules trigger an upgrade to V2.
 
         Args:
             config1: First configuration
@@ -493,11 +612,48 @@ class S3LifecycleManager:
         Returns:
             True if configurations are equal, False otherwise
         """
-        # Convert to normalized JSON strings for comparison
-        def normalize_config(config):
-            if not config:
-                return None
-            return json.dumps(config, sort_keys=True, separators=(',', ':'))
+        def canonicalize_top_level(config: Any) -> Any:
+            if isinstance(config, dict) and 'Rules' in config:
+                return {'Rules': config['Rules']}
+            return config
+
+        def normalize_value(value: Any, parent_key: Optional[str] = None) -> Any:
+            """Recursively normalize dictionaries, unordered lists, and datetime values."""
+            if isinstance(value, (datetime, date)):
+                return value.isoformat()
+
+            if isinstance(value, dict):
+                # In S3 V2, empty Filter {} is semantically equivalent to {'Prefix': ''}
+                if parent_key == 'Filter' and not value:
+                    return {'Prefix': ''}
+                return {
+                    key: normalize_value(nested_value, parent_key=key)
+                    for key, nested_value in sorted(value.items())
+                }
+
+            if isinstance(value, list):
+                normalized_items = [normalize_value(item) for item in value]
+                return sorted(
+                    normalized_items,
+                    key=lambda item: json.dumps(
+                        item,
+                        sort_keys=True,
+                        separators=(',', ':'),
+                        ensure_ascii=False,
+                        default=self._json_default
+                    )
+                )
+
+            return value
+
+        def normalize_config(config: Any) -> str:
+            return json.dumps(
+                normalize_value(canonicalize_top_level(config)),
+                sort_keys=True,
+                separators=(',', ':'),
+                ensure_ascii=False,
+                default=self._json_default
+            )
 
         return normalize_config(config1) == normalize_config(config2)
 
@@ -514,7 +670,10 @@ class S3LifecycleManager:
             self._test_case_1_no_remote_config,
             self._test_case_2_no_conflicts,
             self._test_case_3_with_conflicts,
-            self._test_case_4_validation
+            self._test_case_4_validation,
+            self._test_case_5_order_independent_comparison,
+            self._test_case_6_v1_to_v2_conversion_and_update,
+            self._test_case_7_defensive_safety_checks
         ]
 
         for i, test_case in enumerate(test_cases, 1):
@@ -689,6 +848,349 @@ class S3LifecycleManager:
 
         self.logger.info(Colors.green("SUCCESS: Configuration validation working correctly"))
         return True
+
+    def _test_case_5_order_independent_comparison(self) -> bool:
+        """Test Case 5: Deep comparison ignores list and dictionary order."""
+        self.logger.info("Test Case 5: Order-independent deep comparison")
+        self.logger.info("-" * 48)
+
+        config1 = {
+            "Rules": [
+                {
+                    "ID": "rule-1",
+                    "Status": "Enabled",
+                    "Transitions": [
+                        {"Days": 30, "StorageClass": "STANDARD_IA"},
+                        {"Days": 90, "StorageClass": "GLACIER"}
+                    ]
+                },
+                {"ID": "rule-2", "Status": "Disabled"}
+            ]
+        }
+        config2 = {
+            "Rules": [
+                {"Status": "Disabled", "ID": "rule-2"},
+                {
+                    "Transitions": [
+                        {"StorageClass": "GLACIER", "Days": 90},
+                        {"StorageClass": "STANDARD_IA", "Days": 30}
+                    ],
+                    "Status": "Enabled",
+                    "ID": "rule-1"
+                }
+            ]
+        }
+
+        if not self._configs_equal(config1, config2):
+            self.logger.error("Equivalent reordered configurations were considered different")
+            return False
+
+        different_config = {
+            "Rules": [
+                {"ID": "rule-1", "Status": "Disabled"},
+                {"ID": "rule-2", "Status": "Disabled"}
+            ]
+        }
+        if self._configs_equal(config1, different_config):
+            self.logger.error("Configurations with different values were considered equal")
+            return False
+
+        duplicate_rule_config = {
+            "Rules": config1["Rules"] + [config1["Rules"][0]]
+        }
+        if self._configs_equal(config1, duplicate_rule_config):
+            self.logger.error("Configurations with different duplicate counts were considered equal")
+            return False
+
+        if self._configs_equal(None, {}) or self._configs_equal([], {}):
+            self.logger.error("Different empty value types were considered equal")
+            return False
+
+        self.logger.info(Colors.green("SUCCESS: Deep comparison ignores order and detects value changes"))
+        return True
+
+    def _test_case_6_v1_to_v2_conversion_and_update(self) -> bool:
+        """Test Case 6: Convert V1 rules (without Filter / with base-level Prefix) to V2 and update."""
+        self.logger.info("Test Case 6: Convert V1 rules to V2 and update")
+        self.logger.info("-" * 48)
+
+        class StrictV2MockS3Client:
+            """Mock S3 client enforcing S3/OBS Lifecycle V2 rules."""
+
+            def __init__(self, initial_rules):
+                self.rules = copy.deepcopy(initial_rules)
+                self.put_count = 0
+
+            def get_bucket_lifecycle_configuration(self, Bucket):
+                return {
+                    'ResponseMetadata': {'HTTPStatusCode': 200},
+                    'Rules': copy.deepcopy(self.rules)
+                }
+
+            def put_bucket_lifecycle_configuration(self, Bucket, LifecycleConfiguration):
+                rules = LifecycleConfiguration.get('Rules', [])
+                has_filter = any('Filter' in r for r in rules)
+                has_base_prefix = any('Prefix' in r for r in rules)
+                if has_filter and has_base_prefix:
+                    raise ClientError(
+                        {
+                            'Error': {
+                                'Code': 'MalformedXML',
+                                'Message': 'base level prefix cannot be used in lifecycle v2. '
+                                           'prefix are only supported in the filter.'
+                            }
+                        },
+                        'PutBucketLifecycleConfiguration'
+                    )
+                if any('Prefix' in r or 'Filter' not in r for r in rules):
+                    raise ClientError(
+                        {
+                            'Error': {
+                                'Code': 'MalformedXML',
+                                'Message': 'All rules must use Lifecycle V2 Filter format.'
+                            }
+                        },
+                        'PutBucketLifecycleConfiguration'
+                    )
+                self.rules = copy.deepcopy(rules)
+                self.put_count += 1
+                return {'ResponseMetadata': {'HTTPStatusCode': 200}}
+
+        # 6A: Remote has V1 rules (base-level Prefix, empty Prefix, and missing Filter); local has V2 + V1
+        initial_v1_remote = [
+            {
+                "ID": "obs-v1-prefix",
+                "Status": "Enabled",
+                "Prefix": "archive/",
+                "Expiration": {"Days": 365}
+            },
+            {
+                "ID": "obs-v1-empty-prefix",
+                "Status": "Enabled",
+                "Prefix": "",
+                "Expiration": {"Days": 730}
+            },
+            {
+                "ID": "obs-v1-no-filter",
+                "Status": "Enabled",
+                "Expiration": {"Days": 180}
+            }
+        ]
+        local_config = {
+            "Rules": [
+                {
+                    "ID": "temp-cleanup",
+                    "Status": "Enabled",
+                    "Filter": {"Prefix": "temp/"},
+                    "Expiration": {"Days": 7}
+                },
+                {
+                    "ID": "local-v1-rule",
+                    "Status": "Enabled",
+                    "Prefix": "cache/",
+                    "Expiration": {"Days": 3}
+                }
+            ]
+        }
+
+        prev_client = self.s3_client
+        fd, config_path = tempfile.mkstemp(prefix="test-v1-to-v2-", suffix=".json")
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump(local_config, f)
+
+            mock_s3 = StrictV2MockS3Client(initial_v1_remote)
+            self.s3_client = mock_s3
+
+            # First apply: converts all V1 rules to V2 and updates
+            if not self.apply_lifecycle_management("test-obs-bucket", config_path):
+                self.logger.error("Failed to convert V1 rules to V2 and apply update")
+                return False
+
+            if mock_s3.put_count != 1:
+                self.logger.error(f"Expected 1 PUT operation, got {mock_s3.put_count}")
+                return False
+
+            rules_by_id = {rule['ID']: rule for rule in mock_s3.rules}
+            expected_filters = {
+                "obs-v1-prefix": {"Prefix": "archive/"},
+                "obs-v1-empty-prefix": {"Prefix": ""},
+                "obs-v1-no-filter": {"Prefix": ""},
+                "temp-cleanup": {"Prefix": "temp/"},
+                "local-v1-rule": {"Prefix": "cache/"},
+            }
+            if set(rules_by_id.keys()) != set(expected_filters.keys()):
+                self.logger.error(f"Unexpected merged rule IDs: {set(rules_by_id.keys())}")
+                return False
+
+            for rule_id, expected_filter in expected_filters.items():
+                rule = rules_by_id[rule_id]
+                if 'Prefix' in rule:
+                    self.logger.error(f"Rule '{rule_id}' still contains base-level 'Prefix'")
+                    return False
+                if rule.get('Filter') != expected_filter:
+                    self.logger.error(
+                        f"Rule '{rule_id}' Filter mismatch: expected {expected_filter}, got {rule.get('Filter')}"
+                    )
+                    return False
+
+            # Second apply: verify idempotency (no additional PUT needed)
+            if not self.apply_lifecycle_management("test-obs-bucket", config_path):
+                self.logger.error("Second apply failed during reentrancy check")
+                return False
+
+            if mock_s3.put_count != 1:
+                self.logger.error(f"Expected idempotent second run (1 PUT total), got {mock_s3.put_count}")
+                return False
+
+            # 6B: Remote has ONLY a single V1 rule matching local ID/prefix/days -> still upgrades V1 to V2
+            single_local = {
+                "Rules": [
+                    {
+                        "ID": "temp-cleanup",
+                        "Status": "Enabled",
+                        "Filter": {"Prefix": "temp/"},
+                        "Expiration": {"Days": 7}
+                    }
+                ]
+            }
+            with open(config_path, 'w') as f:
+                json.dump(single_local, f)
+
+            mock_s3_upgrade = StrictV2MockS3Client([
+                {
+                    "ID": "temp-cleanup",
+                    "Status": "Enabled",
+                    "Prefix": "temp/",
+                    "Expiration": {"Days": 7}
+                }
+            ])
+            self.s3_client = mock_s3_upgrade
+
+            if not self.apply_lifecycle_management("test-obs-upgrade", config_path):
+                self.logger.error("Failed to upgrade matching remote V1 rule to V2")
+                return False
+
+            if mock_s3_upgrade.put_count != 1:
+                self.logger.error(f"Expected 1 PUT to upgrade V1 rule to V2, got {mock_s3_upgrade.put_count}")
+                return False
+
+            upgraded = mock_s3_upgrade.rules[0]
+            if 'Prefix' in upgraded or upgraded.get('Filter') != {'Prefix': 'temp/'}:
+                self.logger.error(f"Rule was not properly upgraded to V2: {upgraded}")
+                return False
+
+            self.logger.info(Colors.green("SUCCESS: V1 rules converted to V2, updated, and verified idempotently"))
+            return True
+        finally:
+            self.s3_client = prev_client
+            if os.path.exists(config_path):
+                os.remove(config_path)
+
+    def _test_case_7_defensive_safety_checks(self) -> bool:
+        """Test Case 7: Guard against empty HTTP 200 wipeout, response metadata, datetime, and missing ID."""
+        self.logger.info("Test Case 7: Defensive safety checks")
+        self.logger.info("-" * 40)
+
+        class Empty200MockS3Client:
+            def __init__(self):
+                self.put_count = 0
+
+            def get_bucket_lifecycle_configuration(self, Bucket):
+                # Simulates HTTP 200 where XML was not parsed into 'Rules'
+                return {'ResponseMetadata': {'HTTPStatusCode': 200}}
+
+            def put_bucket_lifecycle_configuration(self, Bucket, LifecycleConfiguration):
+                self.put_count += 1
+                return {'ResponseMetadata': {'HTTPStatusCode': 200}}
+
+        local_config = {
+            "Rules": [
+                {
+                    "ID": "temp-cleanup",
+                    "Status": "Enabled",
+                    "Filter": {"Prefix": "temp/"},
+                    "Expiration": {"Days": 7}
+                }
+            ]
+        }
+
+        prev_client = self.s3_client
+        fd, config_path = tempfile.mkstemp(prefix="test-safety-", suffix=".json")
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump(local_config, f)
+
+            # 7A: HTTP 200 without Rules must abort without calling PUT
+            empty_mock = Empty200MockS3Client()
+            self.s3_client = empty_mock
+            if self.apply_lifecycle_management("test-empty-200", config_path):
+                self.logger.error("Expected apply to fail when GET returns HTTP 200 without 'Rules'")
+                return False
+            if empty_mock.put_count != 0:
+                self.logger.error("PUT was called despite missing 'Rules' in HTTP 200 response!")
+                return False
+
+            # 7B: Extra top-level metadata and empty Filter {} vs {'Prefix': ''} are treated as equal
+            remote_with_meta = {
+                "TransitionDefaultMinimumObjectSize": "all_storage_classes_128K",
+                "Rules": [
+                    {
+                        "ID": "bucket-wide",
+                        "Status": "Enabled",
+                        "Filter": {},
+                        "Expiration": {"Days": 30}
+                    }
+                ]
+            }
+            merged_clean = {
+                "Rules": [
+                    {
+                        "ID": "bucket-wide",
+                        "Status": "Enabled",
+                        "Filter": {"Prefix": ""},
+                        "Expiration": {"Days": 30}
+                    }
+                ]
+            }
+            if not self._configs_equal(remote_with_meta, merged_clean):
+                self.logger.error("Extra top-level metadata or Filter {} broke equality comparison")
+                return False
+
+            # 7C: Remote rules with datetime Expiration.Date and missing ID merge cleanly without crashing
+            remote_edge = {
+                "Rules": [
+                    {
+                        "ID": "date-rule",
+                        "Status": "Enabled",
+                        "Prefix": "compliance/",
+                        "Expiration": {"Date": datetime(2028, 1, 1, tzinfo=timezone.utc)}
+                    },
+                    {
+                        "Status": "Enabled",
+                        "Prefix": "unnamed/",
+                        "Expiration": {"Days": 90}
+                    }
+                ]
+            }
+            merged_edge = self.merge_lifecycle_configs(local_config, remote_edge)
+            if len(merged_edge['Rules']) != 3:
+                self.logger.error(f"Expected 3 merged rules, got {len(merged_edge['Rules'])}")
+                return False
+            if any('Prefix' in r or 'Filter' not in r for r in merged_edge['Rules']):
+                self.logger.error("Edge remote rules were not all normalized to V2")
+                return False
+            # Ensure _configs_equal handles datetime without TypeError
+            if not self._configs_equal(merged_edge, copy.deepcopy(merged_edge)):
+                self.logger.error("Datetime equality check failed")
+                return False
+
+            self.logger.info(Colors.green("SUCCESS: All defensive safety checks passed"))
+            return True
+        finally:
+            self.s3_client = prev_client
+            if os.path.exists(config_path):
+                os.remove(config_path)
 
 
 def main():
