@@ -214,7 +214,7 @@ class S3LifecycleManager:
             return value.isoformat()
         return str(value)
 
-    def normalize_rule_to_v2(self, rule: Dict[str, Any]) -> Dict[str, Any]:
+    def normalize_rule_to_v2(self, rule: Dict[str, Any], log_conversions: bool = True) -> Dict[str, Any]:
         """Normalize an S3 lifecycle rule from legacy V1 format to V2 Filter format.
 
         In S3/OBS Lifecycle V2, base-level 'Prefix' cannot be mixed with 'Filter'.
@@ -223,6 +223,7 @@ class S3LifecycleManager:
 
         Args:
             rule: Lifecycle rule dictionary
+            log_conversions: Whether to log conversion messages
 
         Returns:
             Deep-copied lifecycle rule normalized to V2 format
@@ -234,16 +235,18 @@ class S3LifecycleManager:
         if 'Transition' in normalized and 'Transitions' not in normalized:
             transition = normalized.pop('Transition')
             normalized['Transitions'] = transition if isinstance(transition, list) else [transition]
-            self.logger.debug(f"Converted legacy 'Transition' to 'Transitions' for rule '{rule_id}'")
+            if log_conversions:
+                self.logger.debug(f"Converted legacy 'Transition' to 'Transitions' for rule '{rule_id}'")
 
         if 'NoncurrentVersionTransition' in normalized and 'NoncurrentVersionTransitions' not in normalized:
             nc_transition = normalized.pop('NoncurrentVersionTransition')
             normalized['NoncurrentVersionTransitions'] = (
                 nc_transition if isinstance(nc_transition, list) else [nc_transition]
             )
-            self.logger.debug(
-                f"Converted legacy 'NoncurrentVersionTransition' to 'NoncurrentVersionTransitions' for rule '{rule_id}'"
-            )
+            if log_conversions:
+                self.logger.debug(
+                    f"Converted legacy 'NoncurrentVersionTransition' to 'NoncurrentVersionTransitions' for rule '{rule_id}'"
+                )
 
         if 'Prefix' in normalized:
             prefix = normalized.pop('Prefix')
@@ -251,31 +254,36 @@ class S3LifecycleManager:
 
             if 'Filter' not in normalized or normalized['Filter'] is None:
                 normalized['Filter'] = {'Prefix': prefix_value}
-                self.logger.info(
-                    f"Converted V1 rule '{rule_id}' (Prefix='{prefix_value}') to V2 Filter format"
-                )
+                if log_conversions:
+                    self.logger.info(
+                        f"Converted V1 rule '{rule_id}' (Prefix='{prefix_value}') to V2 Filter format"
+                    )
             elif isinstance(normalized['Filter'], dict) and not normalized['Filter']:
                 normalized['Filter'] = {'Prefix': prefix_value}
-                self.logger.info(
-                    f"Merged base-level Prefix='{prefix_value}' into empty Filter for rule '{rule_id}'"
-                )
+                if log_conversions:
+                    self.logger.info(
+                        f"Merged base-level Prefix='{prefix_value}' into empty Filter for rule '{rule_id}'"
+                    )
             else:
-                self.logger.warning(
-                    f"Rule '{rule_id}' contained both base-level 'Prefix' and 'Filter'; removed base-level 'Prefix'"
-                )
+                if log_conversions:
+                    self.logger.warning(
+                        f"Rule '{rule_id}' contained both base-level 'Prefix' and 'Filter'; removed base-level 'Prefix'"
+                    )
         elif 'Filter' not in normalized or normalized['Filter'] is None:
             # Rule without Filter and without Prefix (whole-bucket V1 rule) -> V2 whole-bucket Filter
             normalized['Filter'] = {'Prefix': ''}
-            self.logger.info(
-                f"Converted rule '{rule_id}' without 'Filter' to V2 whole-bucket Filter"
-            )
+            if log_conversions:
+                self.logger.info(
+                    f"Converted rule '{rule_id}' without 'Filter' to V2 whole-bucket Filter"
+                )
         elif isinstance(normalized['Filter'], dict) and not normalized['Filter']:
             # Normalize empty Filter {} to {'Prefix': ''} for broad S3/Huawei OBS compatibility
             normalized['Filter'] = {'Prefix': ''}
 
         return normalized
 
-    def normalize_lifecycle_config_to_v2(self, config: Dict[str, Any]) -> Dict[str, Any]:
+    def normalize_lifecycle_config_to_v2(self, config: Dict[str, Any],
+                                         log_conversions: bool = True) -> Dict[str, Any]:
         """Normalize all rules in a lifecycle configuration to S3 Lifecycle V2 format.
 
         Also strips non-rule response metadata keys (e.g. TransitionDefaultMinimumObjectSize)
@@ -283,6 +291,7 @@ class S3LifecycleManager:
 
         Args:
             config: Lifecycle configuration dictionary
+            log_conversions: Whether to log conversion messages
 
         Returns:
             V2-normalized lifecycle configuration dictionary
@@ -292,7 +301,10 @@ class S3LifecycleManager:
 
         rules = config.get('Rules', [])
         return {
-            'Rules': [self.normalize_rule_to_v2(rule) for rule in rules]
+            'Rules': [
+                self.normalize_rule_to_v2(rule, log_conversions=log_conversions)
+                for rule in rules
+            ]
         }
 
     def merge_lifecycle_configs(self, local_config: Dict[str, Any],
@@ -598,23 +610,34 @@ class S3LifecycleManager:
 
     def _configs_equal(self, config1: Optional[Dict[str, Any]],
                       config2: Optional[Dict[str, Any]]) -> bool:
-        """Compare two configurations for deep, order-independent equality.
+        """Compare two configurations for deep, order-independent semantic equality.
 
-        Ignores extra top-level S3 response metadata (such as TransitionDefaultMinimumObjectSize)
-        when comparing lifecycle configs with 'Rules', normalizes empty V2 Filter {} to
-        {'Prefix': ''}, and handles datetime values. Intentionally distinguishes legacy V1
-        base-level 'Prefix' from V2 'Filter' so V1 remote rules trigger an upgrade to V2.
+        Normalizes rules to canonical V2 form before comparing so that:
+        - Extra top-level S3 response metadata (e.g. TransitionDefaultMinimumObjectSize)
+          is ignored.
+        - Equivalent whole-bucket / prefix forms (missing Filter, Prefix='', Filter={},
+          Filter={'Prefix': ''}, and Prefix='x/' vs Filter={'Prefix': 'x/'}) compare
+          equal. This is required for S3-compatible providers such as Huawei OBS that
+          accept Filter={'Prefix': ''} on PUT but omit Filter on GET (e.g. for
+          whole-bucket AbortIncompleteMultipartUpload rules).
+        - Datetime values and dict/list ordering differences are handled cleanly.
 
         Args:
             config1: First configuration
             config2: Second configuration
 
         Returns:
-            True if configurations are equal, False otherwise
+            True if configurations are semantically equal, False otherwise
         """
         def canonicalize_top_level(config: Any) -> Any:
-            if isinstance(config, dict) and 'Rules' in config:
-                return {'Rules': config['Rules']}
+            if isinstance(config, dict) and 'Rules' in config and isinstance(config['Rules'], list):
+                return {
+                    'Rules': [
+                        self.normalize_rule_to_v2(rule, log_conversions=False)
+                        if isinstance(rule, dict) else rule
+                        for rule in config['Rules']
+                    ]
+                }
             return config
 
         def normalize_value(value: Any, parent_key: Optional[str] = None) -> Any:
@@ -673,7 +696,8 @@ class S3LifecycleManager:
             self._test_case_4_validation,
             self._test_case_5_order_independent_comparison,
             self._test_case_6_v1_to_v2_conversion_and_update,
-            self._test_case_7_defensive_safety_checks
+            self._test_case_7_defensive_safety_checks,
+            self._test_case_8_huawei_obs_multipart_no_filter_on_get
         ]
 
         for i, test_case in enumerate(test_cases, 1):
@@ -1043,7 +1067,7 @@ class S3LifecycleManager:
                 self.logger.error(f"Expected idempotent second run (1 PUT total), got {mock_s3.put_count}")
                 return False
 
-            # 6B: Remote has ONLY a single V1 rule matching local ID/prefix/days -> still upgrades V1 to V2
+            # 6B: Remote has a V1 rule with changed Days -> updates and upgrades to V2
             single_local = {
                 "Rules": [
                     {
@@ -1062,22 +1086,24 @@ class S3LifecycleManager:
                     "ID": "temp-cleanup",
                     "Status": "Enabled",
                     "Prefix": "temp/",
-                    "Expiration": {"Days": 7}
+                    "Expiration": {"Days": 90}
                 }
             ])
             self.s3_client = mock_s3_upgrade
 
             if not self.apply_lifecycle_management("test-obs-upgrade", config_path):
-                self.logger.error("Failed to upgrade matching remote V1 rule to V2")
+                self.logger.error("Failed to update and upgrade remote V1 rule to V2")
                 return False
 
             if mock_s3_upgrade.put_count != 1:
-                self.logger.error(f"Expected 1 PUT to upgrade V1 rule to V2, got {mock_s3_upgrade.put_count}")
+                self.logger.error(f"Expected 1 PUT to update V1 rule to V2, got {mock_s3_upgrade.put_count}")
                 return False
 
             upgraded = mock_s3_upgrade.rules[0]
-            if 'Prefix' in upgraded or upgraded.get('Filter') != {'Prefix': 'temp/'}:
-                self.logger.error(f"Rule was not properly upgraded to V2: {upgraded}")
+            if ('Prefix' in upgraded or
+                    upgraded.get('Filter') != {'Prefix': 'temp/'} or
+                    upgraded.get('Expiration') != {'Days': 7}):
+                self.logger.error(f"Rule was not properly updated and upgraded to V2: {upgraded}")
                 return False
 
             self.logger.info(Colors.green("SUCCESS: V1 rules converted to V2, updated, and verified idempotently"))
@@ -1186,6 +1212,136 @@ class S3LifecycleManager:
                 return False
 
             self.logger.info(Colors.green("SUCCESS: All defensive safety checks passed"))
+            return True
+        finally:
+            self.s3_client = prev_client
+            if os.path.exists(config_path):
+                os.remove(config_path)
+
+    def _test_case_8_huawei_obs_multipart_no_filter_on_get(self) -> bool:
+        """Test Case 8: Huawei OBS omits Filter on GET for whole-bucket multipart rule after V2 PUT."""
+        self.logger.info("Test Case 8: Huawei OBS whole-bucket multipart rule (no Filter returned on GET)")
+        self.logger.info("-" * 72)
+
+        class HuaweiOBSMockS3Client:
+            """Simulates Huawei OBS: requires V2 Filter on PUT, strips Filter on GET for empty prefix."""
+
+            def __init__(self, initial_rules, get_empty_mode: str = "omit_filter"):
+                self.rules = copy.deepcopy(initial_rules)
+                self.get_empty_mode = get_empty_mode
+                self.put_count = 0
+                self.last_put_rules = []
+
+            def get_bucket_lifecycle_configuration(self, Bucket):
+                returned = []
+                for rule in self.rules:
+                    r = copy.deepcopy(rule)
+                    filt = r.get('Filter')
+                    if isinstance(filt, dict) and (not filt or filt == {'Prefix': ''}):
+                        r.pop('Filter', None)
+                        if self.get_empty_mode == "base_prefix":
+                            r['Prefix'] = ''
+                    returned.append(r)
+                return {
+                    'ResponseMetadata': {'HTTPStatusCode': 200},
+                    'Rules': returned
+                }
+
+            def put_bucket_lifecycle_configuration(self, Bucket, LifecycleConfiguration):
+                rules = LifecycleConfiguration.get('Rules', [])
+                if any('Prefix' in r or 'Filter' not in r for r in rules):
+                    raise ClientError(
+                        {
+                            'Error': {
+                                'Code': 'MalformedXML',
+                                'Message': 'base level prefix cannot be used in lifecycle v2. '
+                                           'prefix are only supported in the filter.'
+                            }
+                        },
+                        'PutBucketLifecycleConfiguration'
+                    )
+                self.last_put_rules = copy.deepcopy(rules)
+                self.rules = copy.deepcopy(rules)
+                self.put_count += 1
+                return {'ResponseMetadata': {'HTTPStatusCode': 200}}
+
+        local_config = {
+            "Rules": [
+                {
+                    "ID": "temp-cleanup",
+                    "Status": "Enabled",
+                    "Filter": {"Prefix": "temp/"},
+                    "Expiration": {"Days": 7}
+                },
+                {
+                    "ID": "logs-cleanup",
+                    "Status": "Enabled",
+                    "Filter": {"Prefix": "logs/"},
+                    "Expiration": {"Days": 30}
+                }
+            ]
+        }
+
+        initial_obs_rules = [
+            {
+                "ID": "abort-incomplete-multipart",
+                "Status": "Enabled",
+                "Prefix": "",
+                "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}
+            }
+        ]
+
+        prev_client = self.s3_client
+        fd, config_path = tempfile.mkstemp(prefix="test-huawei-obs-multipart-", suffix=".json")
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump(local_config, f)
+
+            for mode in ("omit_filter", "base_prefix"):
+                mock_obs = HuaweiOBSMockS3Client(initial_obs_rules, get_empty_mode=mode)
+                self.s3_client = mock_obs
+
+                # Run 1: must convert multipart V1 rule to V2 Filter, merge with local rules,
+                # succeed on PUT, and PASS post-update verification even though GET omits Filter
+                if not self.apply_lifecycle_management(f"huawei-obs-{mode}", config_path):
+                    self.logger.error(f"Run 1 failed for Huawei OBS mode '{mode}'")
+                    return False
+
+                if mock_obs.put_count != 1:
+                    self.logger.error(f"Mode '{mode}': expected 1 PUT on Run 1, got {mock_obs.put_count}")
+                    return False
+
+                put_by_id = {r['ID']: r for r in mock_obs.last_put_rules}
+                if set(put_by_id.keys()) != {'temp-cleanup', 'logs-cleanup', 'abort-incomplete-multipart'}:
+                    self.logger.error(f"Mode '{mode}': unexpected PUT rule IDs {set(put_by_id.keys())}")
+                    return False
+
+                mp_put = put_by_id['abort-incomplete-multipart']
+                if 'Prefix' in mp_put or mp_put.get('Filter') != {'Prefix': ''}:
+                    self.logger.error(f"Mode '{mode}': multipart rule PUT was not V2 Filter: {mp_put}")
+                    return False
+
+                # Confirm GET truly returned multipart rule without Filter
+                get_after = mock_obs.get_bucket_lifecycle_configuration(f"huawei-obs-{mode}")['Rules']
+                mp_get = next(r for r in get_after if r['ID'] == 'abort-incomplete-multipart')
+                if 'Filter' in mp_get:
+                    self.logger.error(f"Mode '{mode}': mock should have omitted Filter on GET")
+                    return False
+
+                # Run 2: must recognize semantic equality and skip redundant PUT (idempotent!)
+                if not self.apply_lifecycle_management(f"huawei-obs-{mode}", config_path):
+                    self.logger.error(f"Run 2 (idempotency) failed for Huawei OBS mode '{mode}'")
+                    return False
+
+                if mock_obs.put_count != 1:
+                    self.logger.error(
+                        f"Mode '{mode}': expected 1 PUT total after idempotent Run 2, got {mock_obs.put_count}"
+                    )
+                    return False
+
+            self.logger.info(
+                Colors.green("SUCCESS: Huawei OBS whole-bucket multipart rule verified and idempotent without Filter on GET")
+            )
             return True
         finally:
             self.s3_client = prev_client

@@ -67,9 +67,9 @@ spec:
             - -c
             - |
               echo "Applying random startup delay to avoid conflicts..."
-              # Generate random delay between 1-150 seconds
-              delay=$((1 + RANDOM % 150))
-              echo "Applying random delay: ${delay} seconds (range: 1-150s)"
+              # Generate random delay between 0-45 seconds
+              delay=$((RANDOM % 46))
+              echo "Applying random delay: ${delay} seconds (range: 0-45s)"
               echo "Bucket: {{ $bucket.name }}"
               echo "Start time: $(date)"
               sleep ${delay}
